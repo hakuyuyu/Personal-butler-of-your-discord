@@ -1,0 +1,10 @@
+# Worker Template Requirements
+# These are needed for each user's worker process
+
+discord.py-self>=2.0.0
+python-telegram-bot>=20.0
+python-dotenv>=1.0.0
+yfinance>=0.2.0
+pandas>=2.0.0
+pandas_ta>=0.3.14
+google-generativeai>=0.3.0
