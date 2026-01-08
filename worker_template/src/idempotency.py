@@ -1,74 +1,52 @@
-"""
-In-memory idempotency cache to prevent duplicate Telegram messages.
-Uses an LRU approach to limit memory usage.
-"""
+import sqlite3
+import os
+import logging
+import time
 
-from collections import OrderedDict
-from threading import Lock
+logger = logging.getLogger(__name__)
 
+# Default to ../state.db relative to this file, or use ENV
+DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "state.db")
+DB_PATH = os.getenv("DB_PATH", DEFAULT_DB_PATH)
 
 class IdempotencyCache:
-    """
-    LRU cache for tracking processed Discord message IDs.
-    Thread-safe for concurrent access.
-    """
-    
-    def __init__(self, max_size: int = 10000):
-        """
-        Initialize the cache.
-        
-        Args:
-            max_size: Maximum number of message IDs to store.
-        """
-        self._cache: OrderedDict[int, bool] = OrderedDict()
-        self._max_size = max_size
-        self._lock = Lock()
-    
+    def __init__(self, db_path: str = None):
+        self.db_path = db_path or DB_PATH
+        # Ensure directory exists
+        os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
+        self._init_db()
+
+    def _init_db(self):
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS processed_messages (
+                        message_id TEXT PRIMARY KEY,
+                        processed_at REAL
+                    )
+                """)
+                # Cleanup old records (keep last 7 days)
+                conn.execute("DELETE FROM processed_messages WHERE processed_at < ?", (time.time() - 7*24*3600,))
+        except Exception as e:
+            logger.error(f"Failed to init state.db at {self.db_path}: {e}")
+
     def check_and_add(self, message_id: int) -> bool:
         """
-        Check if a message ID has been processed, and add it if not.
-        
-        Args:
-            message_id: Discord message ID to check.
-            
-        Returns:
-            True if the message is new (should be processed).
-            False if the message was already processed (duplicate).
+        Returns True if message is NEW (not processed).
+        Adds it to DB immediately.
         """
-        with self._lock:
-            if message_id in self._cache:
-                # Move to end (most recently used)
-                self._cache.move_to_end(message_id)
-                return False
-            
-            # Add new entry
-            self._cache[message_id] = True
-            
-            # Evict oldest if over capacity
-            while len(self._cache) > self._max_size:
-                self._cache.popitem(last=False)
-            
+        cid = str(message_id)
+        try:
+            with sqlite3.connect(self.db_path) as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT 1 FROM processed_messages WHERE message_id = ?", (cid,))
+                if cursor.fetchone():
+                    return False # Already exists
+                
+                cursor.execute("INSERT INTO processed_messages (message_id, processed_at) VALUES (?, ?)", (cid, time.time()))
+                return True
+        except sqlite3.IntegrityError:
+            return False
+        except Exception as e:
+            logger.error(f"DB Error checking idempotency: {e}")
             return True
-    
-    def contains(self, message_id: int) -> bool:
-        """
-        Check if a message ID is in the cache (without modifying).
-        
-        Args:
-            message_id: Discord message ID to check.
-            
-        Returns:
-            True if the message ID is cached.
-        """
-        with self._lock:
-            return message_id in self._cache
-    
-    def size(self) -> int:
-        """Return the current size of the cache."""
-        with self._lock:
-            return len(self._cache)
-    
-    def clear(self) -> None:
-        """Clear all entries from the cache."""
-        with self._lock:
-            self._cache.clear()
