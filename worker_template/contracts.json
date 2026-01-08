@@ -1,0 +1,22 @@
+{
+  "default": {
+    "name": "DefaultContract",
+    "version": "1.0",
+    "encoding_rules": {
+      "bullish_put": "short_put",
+      "bearish_call": "short_call",
+      "bullish_call": "long_call",
+      "bearish_put": "long_put"
+    },
+    "action_flag_priority": ["STO", "BTO", "STC", "BTC"],
+    "defaults": {
+      "no_flag_action": "buy_side"
+    }
+  },
+  "1234567890": { 
+    "name": "ExampleSourceOverwrite",
+    "encoding_rules": {
+      "bullish_put": "long_put"
+    }
+  }
+}
