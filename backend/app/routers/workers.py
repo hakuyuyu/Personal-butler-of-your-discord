@@ -14,7 +14,7 @@ router = APIRouter()
 
 # ============ User Endpoints (JWT Auth) ============
 
-@router.post("/", response_model=schemas.WorkerKeyResponse)
+@router.post("", response_model=schemas.WorkerKeyResponse)
 async def create_worker(
     data: schemas.WorkerCreate,
     db: Session = Depends(get_db),
@@ -40,7 +40,7 @@ async def create_worker(
     }
 
 
-@router.get("/", response_model=List[schemas.WorkerResponse])
+@router.get("", response_model=List[schemas.WorkerResponse])
 async def list_workers(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
