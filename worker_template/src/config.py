@@ -1,115 +1,96 @@
-"""
-Configuration loader for the Discord-Telegram relay application.
-Loads environment variables and validates required credentials.
-Supports multiple channels with different routing configurations.
-"""
 
 import os
+import json
+import logging
 from dataclasses import dataclass, field
-from typing import Set
+from typing import Set, Dict, Any
 from dotenv import load_dotenv
 
+logger = logging.getLogger(__name__)
 
 @dataclass
 class Config:
     """Application configuration."""
     discord_token: str
     
-    # Channel 1: Premium/Regular routing (original alert channel)
-    telegram_regular_bot_token: str
-    telegram_regular_chat_id: str
-    telegram_premium_bot_token: str
-    telegram_premium_chat_id: str
-    alert_channel_ids: Set[int] = field(default_factory=set)
+    # Telegram
+    telegram_bot_token: str
+    telegram_chat_id: str
     
-    # Channel 2: Ticker-only filtering (new channel)
-    telegram_ticker_bot_token: str = ""
-    telegram_ticker_chat_id: str = ""
-    ticker_channel_ids: Set[int] = field(default_factory=set)
-    
-    # VIP Users: Messages from these users go to premium bot (across all channels)
-    vip_user_ids: Set[int] = field(default_factory=set)
+    # Monitor Sources
+    channel_ids: Set[int] = field(default_factory=set)
+    user_ids: Set[int] = field(default_factory=set)
     
     # Enrichment
     deepseek_api_key: str = ""
     enable_enrichment: bool = False
+    
+    # Contracts
+    feed_contracts: Dict[str, Any] = field(default_factory=dict)
 
 
-def _parse_channel_ids(channel_str: str) -> Set[int]:
-    """Parse comma-separated channel IDs into a set of integers."""
-    channel_ids = set()
-    if channel_str.strip():
-        for ch in channel_str.split(","):
-            ch = ch.strip()
-            if ch:
+def _parse_ids(id_str: str) -> Set[int]:
+    ids = set()
+    if id_str.strip():
+        for i in id_str.split(","):
+            i = i.strip()
+            if i:
                 try:
-                    channel_ids.add(int(ch))
+                    ids.add(int(i))
                 except ValueError:
-                    print(f"Warning: Invalid channel ID '{ch}', skipping")
-    return channel_ids
-
+                    pass
+    return ids
 
 def load_config() -> Config:
-    """
-    Load configuration from environment variables.
-    
-    Returns:
-        Config object with validated credentials.
-        
-    Raises:
-        ValueError: If required environment variables are missing.
-    """
     load_dotenv()
     
+    # Simplify for MVP Option B2
+    # We just need one Telegram output for now as per spec "User registers a Telegram bot token"
+    # But sticking to existing env vars if compatible
     discord_token = os.getenv("DISCORD_BOT_TOKEN")
     
-    # Channel 1: Alert channel (premium/regular routing)
-    telegram_regular_token = os.getenv("TELEGRAM_REGULAR_BOT_TOKEN")
-    telegram_regular_chat_id = os.getenv("TELEGRAM_REGULAR_CHAT_ID")
-    telegram_premium_token = os.getenv("TELEGRAM_PREMIUM_BOT_TOKEN")
-    telegram_premium_chat_id = os.getenv("TELEGRAM_PREMIUM_CHAT_ID")
-    alert_channels = os.getenv("DISCORD_CHANNEL_IDS", "")
+    # Prefer specific vars, fallback to the ones in previous template
+    tg_token = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_REGULAR_BOT_TOKEN")
+    tg_chat = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_REGULAR_CHAT_ID")
     
-    # Channel 2: Ticker-only channel
-    telegram_ticker_token = os.getenv("TELEGRAM_TICKER_BOT_TOKEN", "")
-    telegram_ticker_chat_id = os.getenv("TELEGRAM_TICKER_CHAT_ID", "")
-    ticker_channels = os.getenv("DISCORD_TICKER_CHANNEL_IDS", "")
+    channels = os.getenv("DISCORD_CHANNEL_IDS", "")
+    users = os.getenv("DISCORD_USER_IDS", "")  # New: monitor specific users
     
-    # VIP Users: Messages from these users always go to premium bot
-    vip_users = os.getenv("DISCORD_VIP_USER_IDS", "")
-    
-    # Enrichment
-    deepseek_api_key = os.getenv("DEEPSEEK_API_KEY", "")
+    deepseek_key = os.getenv("DEEPSEEK_API_KEY", "")
     enable_enrichment = os.getenv("ENABLE_ENRICHMENT", "false").lower() == "true"
     
-    # Validate required fields
+    # Load contracts
+    contracts = {}
+    contract_path = os.getenv("CONTRACTS_FILE", "contracts.json")
+    # Resolve relative to this file's parent + up one level (root of worker)
+    # assuming config.py is in src/
+    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    full_path = os.path.join(root_dir, contract_path)
+    
+    if os.path.exists(full_path):
+        try:
+            with open(full_path, 'r') as f:
+                contracts = json.load(f)
+        except Exception as e:
+            logger.error(f"Failed to load contracts: {e}")
+    else:
+        logger.warning(f"Contracts file not found at {full_path}")
+
     missing = []
-    if not discord_token:
-        missing.append("DISCORD_BOT_TOKEN")
-    if not telegram_regular_token:
-        missing.append("TELEGRAM_REGULAR_BOT_TOKEN")
-    if not telegram_regular_chat_id:
-        missing.append("TELEGRAM_REGULAR_CHAT_ID")
-    if not telegram_premium_token:
-        missing.append("TELEGRAM_PREMIUM_BOT_TOKEN")
-    if not telegram_premium_chat_id:
-        missing.append("TELEGRAM_PREMIUM_CHAT_ID")
+    if not discord_token: missing.append("DISCORD_BOT_TOKEN")
+    if not tg_token: missing.append("TELEGRAM_BOT_TOKEN")
+    if not tg_chat: missing.append("TELEGRAM_CHAT_ID")
     
     if missing:
-        raise ValueError(f"Missing required environment variables: {', '.join(missing)}")
-    
+        raise ValueError(f"Missing env vars: {missing}")
+
     return Config(
         discord_token=discord_token,
-        telegram_regular_bot_token=telegram_regular_token,
-        telegram_regular_chat_id=telegram_regular_chat_id,
-        telegram_premium_bot_token=telegram_premium_token,
-        telegram_premium_chat_id=telegram_premium_chat_id,
-        alert_channel_ids=_parse_channel_ids(alert_channels),
-        telegram_ticker_bot_token=telegram_ticker_token,
-        telegram_ticker_chat_id=telegram_ticker_chat_id,
-        ticker_channel_ids=_parse_channel_ids(ticker_channels),
-        vip_user_ids=_parse_channel_ids(vip_users),
-        deepseek_api_key=deepseek_api_key,
+        telegram_bot_token=tg_token,
+        telegram_chat_id=tg_chat,
+        channel_ids=_parse_ids(channels),
+        user_ids=_parse_ids(users),
+        deepseek_api_key=deepseek_key,
         enable_enrichment=enable_enrichment,
+        feed_contracts=contracts
     )
-

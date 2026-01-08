@@ -1,323 +1,155 @@
-"""
-Discord client with real-time message event listener.
-Forwards messages to processor and then to Telegram.
-Uses discord.py-self for user token support.
-
-Supports multiple channel types:
-- Alert channels: Premium/Regular routing based on ticker
-- Ticker channels: Only forward messages containing tickers
-"""
 
 import logging
 import discord
 from discord import Message
+from datetime import datetime
+import asyncio
 
 from .config import Config
-from .message_processor import (
-    extract_tickers,
-    clean_message,
-    is_premium,
-    format_telegram_message,
-)
-from .telegram_client import TelegramClient
-from .idempotency import IdempotencyCache
+from .models import RawDiscordMessage, ComputedData, EnrichedFlow
+from .feed_contract import FeedContractEngine
+from .parser import ParserNormalizer
 from .market_data import MarketDataService
 from .ai_analyzer import AIAnalyzer
-from .feedback_logger import FeedbackLogger
+from .telegram_client import TelegramClient
+from .idempotency import IdempotencyCache
 
 logger = logging.getLogger(__name__)
 
-
-class DiscordAlertClient(discord.Client):
-    """
-    Discord client that listens to messages and forwards alerts to Telegram.
-    Works with user tokens (self-bot) for monitoring channels without admin access.
-    
-    Supports two routing modes:
-    - Alert channels: Premium tickers → Premium bot, others → Regular bot
-    - Ticker channels: Only messages with tickers → Ticker bot
-    
-    ⚠️ Note: Using user tokens (self-bots) violates Discord's Terms of Service.
-    Use at your own risk - your account may be banned.
-    """
-    
-    def __init__(
-        self,
-        config: Config,
-        telegram_client: TelegramClient,
-        premium_tickers: set,
-        idempotency_cache: IdempotencyCache,
-    ):
-        """
-        Initialize the Discord client.
-        
-        Args:
-            config: Application configuration.
-            telegram_client: Telegram client for sending messages.
-            premium_tickers: Set of premium ticker symbols.
-            idempotency_cache: Cache for preventing duplicate messages.
-        """
-        # discord.py-self doesn't require intents for user tokens
+class DiscordWorkerClient(discord.Client):
+    def __init__(self, config: Config, telegram: TelegramClient, idempotency: IdempotencyCache):
         super().__init__()
+        self.config = config
+        self.telegram = telegram
+        self.idempotency = idempotency
         
-        self._config = config
-        self._telegram = telegram_client
-        self._premium_tickers = premium_tickers
-        self._idempotency = idempotency_cache
-        
-        # Initialize Enrichment Services
-        self._market_data = MarketDataService()
-        self._ai_analyzer = AIAnalyzer(config.deepseek_api_key)
-    
+        # Modules
+        self.contract_engine = FeedContractEngine()
+        self.parser = ParserNormalizer(self.contract_engine)
+        self.market_data = MarketDataService()
+        self.ai = AIAnalyzer(config.deepseek_api_key)
+
     async def on_ready(self):
-        """Called when the bot has connected to Discord."""
-        logger.info(f"Connected to Discord as {self.user}")
-        
-        if self._config.alert_channel_ids:
-            logger.info(f"Alert channels (premium/regular): {self._config.alert_channel_ids}")
-        
-        if self._config.ticker_channel_ids:
-            logger.info(f"Ticker channels (ticker-only filter): {self._config.ticker_channel_ids}")
-            
-        if self._config.vip_user_ids:
-            logger.info(f"VIP users (always premium): {self._config.vip_user_ids}")
-        
-        if not self._config.alert_channel_ids and not self._config.ticker_channel_ids:
-            logger.warning("No channels configured! Add channel IDs to .env")
-        
-        if self._config.enable_enrichment:
-            logger.info("✨ AI Enrichment Enabled (Gemini + Market Data)")
-        else:
-            logger.info("AI Enrichment Disabled")
-        
-        logger.info(f"Premium tickers loaded: {len(self._premium_tickers)}")
-    
+        logger.info(f"Worker connected as {self.user}")
+        logger.info(f"Monitoring Channels: {self.config.channel_ids}")
+        logger.info(f"Monitoring Users: {self.config.user_ids}")
+        logger.info(f"Enrichment: {'Enabled' if self.config.enable_enrichment else 'Disabled'}")
+
     async def on_message(self, message: Message):
-        """
-        Handle incoming Discord messages in real-time.
-        
-        Args:
-            message: Discord message event.
-        """
-        import os
-        from datetime import datetime
-        
-        # Ignore bot's own messages
         if message.author == self.user:
             return
-        
-        pid = os.getpid()
-        ts = datetime.now().strftime("%H:%M:%S.%f")
-        logger.info(f"[Process:{pid} Time:{ts}] MsgID:{message.id} Author:{message.author.id} Channel:{message.channel.id} Content: {message.content[:30]}...")
-        
-        channel_id = message.channel.id
-        author_id = message.author.id
-        
-        # Check if message is from a VIP user (routes to premium bot)
-        is_vip_user = author_id in self._config.vip_user_ids
-        
-        # Determine which type of channel this is
-        is_alert_channel = channel_id in self._config.alert_channel_ids
-        is_ticker_channel = channel_id in self._config.ticker_channel_ids
-        
-        # Skip if not in any monitored channel AND not from VIP user
-        if not is_alert_channel and not is_ticker_channel and not is_vip_user:
-            return
-        
-        # Check idempotency - skip if already processed
-        if not self._idempotency.check_and_add(message.id):
-            logger.info(f"[Process:{pid}] ⚠️ Skipping duplicate message ID: {message.id} (Idempotency Hit)")
-            return
-        
-        logger.info(f"[Process:{pid}] Processing new message ID: {message.id}")
-        
-        # Get message content
-        content = message.content
-        
-        # Ignore messages with no text content (images/attachments only)
-        if not content or not content.strip():
-            logger.debug(f"Skipping message with no text content: {message.id}")
-            return
-        
-        # Process based on source type
-        try:
-            # VIP users always go to premium bot (highest priority)
-            if is_vip_user:
-                logger.info(f"[Process:{pid}] Routing MSG:{message.id} as VIP")
-                await self._process_vip_user_message(content, message.id, message.author.name)
-            elif is_ticker_channel:
-                logger.info(f"[Process:{pid}] Routing MSG:{message.id} as TICKER")
-                await self._process_ticker_channel_message(content, message.id)
-            elif is_alert_channel:
-                logger.info(f"[Process:{pid}] Routing MSG:{message.id} as ALERT")
-                await self._process_alert_channel_message(content, message.id)
-                
-        except Exception as e:
-            logger.error(f"Error processing message {message.id}: {e}")
-            logger.exception("Full traceback:")
 
-    async def _enrich_message_content(self, content: str, tickers: list) -> str:
-        """
-        Enrich message with market data and AI analysis.
-        ZERO-HALLUCINATION: Uses N/A for missing data, never estimates.
-        """
-        if not self._config.enable_enrichment or not tickers:
-            return content
-            
-        # Analyze primary ticker (first one found)
-        ticker = tickers[0]
-        logger.info(f"Enriching alert for {ticker}...")
+        # 1. Source Filtering
+        is_monitored_channel = message.channel.id in self.config.channel_ids
+        is_monitored_user = message.author.id in self.config.user_ids
         
-        # 1. Fetch Market Data
-        metrics = await self._market_data.get_enrichment_data(ticker)
-        if not metrics:
-            return content
+        if not (is_monitored_channel or is_monitored_user):
+            return
+
+        # 2. Idempotency
+        if not self.idempotency.check_and_add(message.id):
+            return
             
-        # 2. Get AI Judgment
-        ai_judgment = await self._ai_analyzer.analyze_flow(ticker, content, metrics)
-        
-        # 3. Format Output Block (NEW SPECIFICATION)
-        # RS SKIPPED - not meaningful with daily data
-        enrichment_block = (
-            f"\n\n"
-            f"VWAP: {metrics.get('vwap', 'N/A')}\n"
-            f"ATR: {metrics.get('atr', 'N/A')}\n"
-            f"RSI (14): {metrics.get('rsi', 'N/A')}\n\n"
-            f"AI Flow Verdict:\n"
-            f"{ai_judgment}"
+        logger.info(f"Processing MSG {message.id} from {message.author.name}")
+
+        # 3. Create Raw Object
+        raw_msg = RawDiscordMessage(
+            source="discord",
+            source_id=str(message.channel.id),
+            source_type="channel" if message.guild else "dm",
+            message_id=str(message.id),
+            author_id=str(message.author.id),
+            timestamp=datetime.now().isoformat(),
+            content=message.content,
+            attachments=[a.url for a in message.attachments]
         )
-        
-        return content + enrichment_block
 
-    async def _process_alert_channel_message(self, content: str, message_id: int):
-        """
-        Process message from alert channel (premium/regular routing).
-        """
-        # Extract tickers and determine premium status
-        tickers = extract_tickers(content)
-        is_premium_msg = is_premium(tickers, self._premium_tickers)
-        
-        # Clean the message
-        cleaned = clean_message(content)
-        
-        # Enrich with AI/Market Data (if enabled)
-        enriched = await self._enrich_message_content(cleaned, tickers)
-        
-        formatted = format_telegram_message(enriched, is_premium_msg)
-        
-        # Only forward if there's content after processing
-        if formatted.strip():
-            channel_type = "PREMIUM" if is_premium_msg else "regular"
-            logger.info(f"[Alert] Forwarding ({channel_type}): {formatted[:80]}...")
-            await self._telegram.send_message(formatted, is_premium=is_premium_msg)
-        else:
-            logger.debug(f"Skipping empty processed message: {message_id}")
-    
-    async def _process_vip_user_message(self, content: str, message_id: int, author_name: str):
-        """
-        Process message from VIP user (always goes to premium bot with ⭐).
-        """
-        tickers = extract_tickers(content)
-        
-        # Clean message
-        cleaned = clean_message(content)
-        
-        # Enrich with AI/Market Data (if enabled)
-        enriched = await self._enrich_message_content(cleaned, tickers)
-        
-        formatted = format_telegram_message(enriched, is_premium_msg=True)
-        
-        # Only forward if there's content after processing
-        if formatted.strip():
-            logger.info(f"[VIP:{author_name}] Forwarding: {formatted[:80]}...")
-            await self._telegram.send_message(formatted, is_premium=True)
-        else:
-            logger.debug(f"Skipping empty VIP message: {message_id}")
-    
-    async def on_reaction_add(self, reaction, user):
-        """
-        Handle reactions for the Data Flywheel.
-        Logs ✅ and ❌ reactions on bot messages to build a preference dataset.
-        """
-        if user == self.user:
-            return
-            
-        # Only care about specific feedback emojis
-        if str(reaction.emoji) not in ["✅", "❌", "⚠️"]:
-            return
-            
-        # We can only log distinct messages we actually have the content for.
+        # 4. Pipeline Execution
+        await self._run_pipeline(raw_msg)
+
+    async def _run_pipeline(self, raw_msg: RawDiscordMessage):
         try:
-            message = reaction.message
-            content = message.content
-            if content:
-                FeedbackLogger.log_reaction(
-                    message_content=content,
-                    reaction=str(reaction.emoji),
-                    user=user.name,
-                    channel=str(message.channel)
-                )
+            # A. Determine Contract
+            # Look up by channel ID, else default
+            contract = self.config.feed_contracts.get(raw_msg.source_id, 
+                       self.config.feed_contracts.get("default", {}))
+            
+            # B. Parse & Normalize
+            normalized = self.parser.parse(raw_msg, contract)
+            if not normalized:
+                logger.debug("Message not parsed as valid flow. Skipping.")
+                return
+
+            logger.info(f"Detected Flow: {normalized.ticker} {normalized.classified_position}")
+
+            # C. Enrich (Market Data + Compute)
+            market_data = await self.market_data.get_market_data(normalized.ticker)
+            
+            # Compute DTE
+            dte = 0
+            horizon = "Intraday"
+            if normalized.expiration and normalized.expiration != "N/A":
+                try:
+                    exp_date = datetime.strptime(normalized.expiration, "%Y-%m-%d").date()
+                    today = datetime.now().date()
+                    dte = (exp_date - today).days
+                    if dte < 7: horizon = "Short-Term/Gamma"
+                    elif dte < 30: horizon = "Medium-Term"
+                    else: horizon = "Long-Term/Positional"
+                except:
+                    pass
+            
+            computed = ComputedData(dte=dte, horizon=horizon)
+            
+            enriched = EnrichedFlow(
+                normalized_flow=normalized,
+                market=market_data,
+                computed=computed
+            )
+
+            # D. AI Analysis
+            verdict = ""
+            reason = ""
+            if self.config.enable_enrichment:
+                logger.info(f"Running AI analysis for {normalized.ticker}...")
+                analysis_text = await self.ai.analyze(enriched)
+                # Parse the AI 2-line output if possible, or just attach
+                verdict = analysis_text
+            
+            # E. Format & Publish
+            formatted_msg = self._format_alert(enriched, verdict)
+            await self.telegram.send_message(formatted_msg)
+            logger.info("Alert sent to Telegram.")
+
         except Exception as e:
-            logger.warning(f"Feedback log error: {e}")
+            logger.exception(f"Pipeline failed: {e}")
 
-    async def _process_ticker_channel_message(self, content: str, message_id: int):
-        """
-        Process message from ticker channel (only forward if contains ticker).
-        Now supports AI ENRICHMENT (with rate limit fallback).
-        """
-        # Extract tickers - only forward if message contains at least one ticker
-        tickers = extract_tickers(content)
+    def _format_alert(self, enriched: EnrichedFlow, ai_verdict: str) -> str:
+        f = enriched.normalized_flow
+        m = enriched.market
+        c = enriched.computed
         
-        if not tickers:
-            logger.debug(f"[Ticker] No tickers found, skipping: {message_id}")
-            return
+        # Emojis based on position
+        pos_emoji = "🤔"
+        if "long_call" in f.classified_position: pos_emoji = "🐂 Long Call"
+        elif "long_put" in f.classified_position: pos_emoji = "🐻 Long Put"
+        elif "short_put" in f.classified_position: pos_emoji = "🐂 Short Put (Bullish)"
+        elif "short_call" in f.classified_position: pos_emoji = "🐻 Short Call (Bearish)"
         
-        # Clean the message
-        cleaned = clean_message(content)
+        # Spec format
+        # $TICKER | Call/Put | Expiry (XX DTE) | $Premium
+        row1 = f"${f.ticker} | {f.option_type.upper()} | {f.expiration} ({c.dte}d) | ${f.premium_usd:,.0f}"
+        row2 = f"📌 Position: {pos_emoji}"
+        row3 = f"📊 Price: {m.price} | VWAP: {m.vwap_pct:.1f}% | ATR: {m.atr_pct:.1f}%" if m.atr_pct else f"📊 Price: {m.price}"
+        row4 = f"🎯 Horizon: {c.horizon}"
         
-        # Enrich with AI/Market Data (if enabled)
-        # Note: Ticker channel volume is high, so this might succeed or fail/skip based on rate limits
-        enriched = await self._enrich_message_content(cleaned, tickers)
-        
-        # Only forward if there's content after processing
-        if enriched.strip():
-            logger.info(f"[Ticker] Forwarding (tickers: {tickers}): {enriched[:80]}...")
-            await self._telegram.send_message(enriched, use_ticker_bot=True)
-        else:
-            logger.debug(f"Skipping empty processed message: {message_id}")
-    
-    async def on_error(self, event: str, *args, **kwargs):
-        """Handle errors in event handlers."""
-        logger.exception(f"Error in {event}")
+        msg = f"{row1}\n{row2}\n{row3}\n{row4}"
+        if ai_verdict:
+            msg += f"\n\n{ai_verdict}"
+            
+        return msg
 
-
-from typing import Optional
-
-
-def create_discord_client(
-    config: Config,
-    telegram_client: TelegramClient,
-    premium_tickers: set,
-    idempotency_cache: Optional[IdempotencyCache] = None,
-) -> DiscordAlertClient:
-    """
-    Factory function to create a configured Discord client.
-    
-    Args:
-        config: Application configuration.
-        telegram_client: Telegram client for sending messages.
-        premium_tickers: Set of premium ticker symbols.
-        idempotency_cache: Optional cache (creates new if not provided).
-        
-    Returns:
-        Configured DiscordAlertClient instance.
-    """
-    if idempotency_cache is None:
-        idempotency_cache = IdempotencyCache()
-    
-    return DiscordAlertClient(
-        config=config,
-        telegram_client=telegram_client,
-        premium_tickers=premium_tickers,
-        idempotency_cache=idempotency_cache,
-    )
+def create_discord_client(config: Config, telegram: TelegramClient, idempotency: IdempotencyCache = None):
+    if not idempotency:
+        idempotency = IdempotencyCache()
+    return DiscordWorkerClient(config, telegram, idempotency)
