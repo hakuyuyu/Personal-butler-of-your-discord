@@ -1,83 +1,127 @@
 import logging
 import asyncio
+import httpx
 from typing import Optional, Dict
-from datetime import datetime
-import pandas as pd
-import numpy as np
-import yfinance as yf
+from datetime import datetime, timedelta
+import os
+
 from .models import MarketData
 
 logger = logging.getLogger(__name__)
 
+# Finnhub API (Primary - 60 req/min)
+FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY", "d39khe9r01qoho9g8ib0d39khe9r01qoho9g8ibg")
+FINNHUB_BASE_URL = "https://finnhub.io/api/v1"
+
+# Simple in-memory cache
+_cache: Dict[str, tuple] = {}  # {ticker: (MarketData, timestamp)}
+CACHE_TTL = timedelta(minutes=1)
+
+
 class MarketDataService:
-    def __init__(self):
-        pass
-
+    def __init__(self, finnhub_key: str = None):
+        self.finnhub_key = finnhub_key or FINNHUB_API_KEY
+    
     async def get_market_data(self, ticker: str) -> MarketData:
-        """
-        Fetch market data using yfinance.
-        """
+        """Fetch market data. Tries Finnhub first, falls back to yfinance."""
+        
+        # Check cache
+        if ticker in _cache:
+            data, ts = _cache[ticker]
+            if datetime.now() - ts < CACHE_TTL:
+                logger.debug(f"Cache hit for {ticker}")
+                return data
+        
+        # Try Finnhub first
         try:
-            loop = asyncio.get_running_loop()
-            metrics = await loop.run_in_executor(None, self._fetch_metrics, ticker)
-            
-            if not metrics:
-                return MarketData(price=0.0)
-
-            return MarketData(
-                price=metrics.get('price', 0.0),
-                vwap_pct=metrics.get('vwap_pct'),
-                atr_pct=metrics.get('atr_pct'),
-                iv_pct=None, # Not available in basic yfinance
-                delta=None, # Not available
-                vega=None   # Not available
-            )
+            data = await self._fetch_finnhub(ticker)
+            if data and data.price > 0:
+                _cache[ticker] = (data, datetime.now())
+                return data
         except Exception as e:
-            logger.error(f"Error fetching data for {ticker}: {e}")
-            return MarketData(price=0.0)
-
-    def _fetch_metrics(self, ticker: str) -> Optional[Dict]:
+            logger.warning(f"Finnhub failed for {ticker}: {e}")
+        
+        # Fallback to yfinance
         try:
-            # Fetch 1mo of data for ATR/VWAP
-            df = yf.download(ticker, period="1mo", interval="1d", auto_adjust=True, progress=False)
+            data = await self._fetch_yfinance(ticker)
+            if data:
+                _cache[ticker] = (data, datetime.now())
+                return data
+        except Exception as e:
+            logger.warning(f"yfinance failed for {ticker}: {e}")
+        
+        return MarketData(price=0.0)
+
+    async def _fetch_finnhub(self, ticker: str) -> Optional[MarketData]:
+        """Fetch from Finnhub API."""
+        async with httpx.AsyncClient() as client:
+            # Get quote
+            resp = await client.get(
+                f"{FINNHUB_BASE_URL}/quote",
+                params={"symbol": ticker, "token": self.finnhub_key},
+                timeout=10.0
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            
+            if data.get("c", 0) == 0:
+                return None
+            
+            current = float(data["c"])  # Current price
+            open_price = float(data["o"])  # Open
+            high = float(data["h"])
+            low = float(data["l"])
+            prev_close = float(data["pc"])
+            
+            # Calculate simple metrics
+            # VWAP approximation: (H+L+C)/3 vs current
+            typical = (high + low + current) / 3
+            vwap_pct = ((current - typical) / typical) * 100 if typical else 0
+            
+            # ATR approximation from single day (H-L as % of price)
+            day_range = high - low
+            atr_pct = (day_range / current) * 100 if current else 0
+            
+            return MarketData(
+                price=current,
+                vwap_pct=vwap_pct,
+                atr_pct=atr_pct
+            )
+
+    async def _fetch_yfinance(self, ticker: str) -> Optional[MarketData]:
+        """Fallback to yfinance."""
+        import yfinance as yf
+        import pandas as pd
+        
+        loop = asyncio.get_running_loop()
+        
+        def fetch():
+            df = yf.download(ticker, period="5d", interval="1d", progress=False)
             if df.empty:
                 return None
-                
-            # Handle MultiIndex if present
+            
             if isinstance(df.columns, pd.MultiIndex):
                 df.columns = df.columns.get_level_values(0)
             df = df.loc[:, ~df.columns.duplicated()]
-
-            current_price = float(df['Close'].iloc[-1])
             
-            # ATR (14)
+            current = float(df['Close'].iloc[-1])
+            
+            # ATR from 5 days
             high = df['High']
             low = df['Low']
             close = df['Close']
-            close_prev = close.shift(1)
+            tr = pd.concat([
+                high - low,
+                (high - close.shift(1)).abs(),
+                (low - close.shift(1)).abs()
+            ], axis=1).max(axis=1)
+            atr = tr.mean()
+            atr_pct = (atr / current) * 100
             
-            tr1 = high - low
-            tr2 = (high - close_prev).abs()
-            tr3 = (low - close_prev).abs()
-            tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
-            atr = tr.rolling(window=14).mean().iloc[-1]
-            atr_pct = (atr / current_price) * 100
+            # VWAP proxy (distance from 5d avg)
+            avg = close.mean()
+            vwap_pct = ((current - avg) / avg) * 100
             
-            # VWAP (Approximation based on last day)
-            # For daily data, VWAP is just Typical Price if we don't have intraday
-            # Using 1mo average vs current price as a proxy for "Trend vs VWAP" style indicator if we lack intraday
-            # But let's try to get intraday for the last day? 
-            # yfinance 1d interval doesn't give intraday VWAP. 
-            # We'll stick to a simple proxy or just omit if no intraday.
-            # Let's use simple distance from 20SMA as a "VWAP-like" mean reversion metric for now
-            sma20 = close.rolling(window=20).mean().iloc[-1]
-            vwap_pct = ((current_price - sma20) / sma20) * 100
-
-            return {
-                "price": current_price,
-                "atr_pct": float(atr_pct),
-                "vwap_pct": float(vwap_pct)
-            }
-        except Exception as e:
-            logger.debug(f"yfinance error for {ticker}: {e}")
-            return None
+            return MarketData(price=current, vwap_pct=vwap_pct, atr_pct=atr_pct)
+        
+        return await loop.run_in_executor(None, fetch)
