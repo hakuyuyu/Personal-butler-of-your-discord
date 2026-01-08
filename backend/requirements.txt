@@ -8,5 +8,5 @@ python-jose[cryptography]>=3.3.0
 passlib[bcrypt]>=1.7.4
 httpx>=0.24.0
 python-dotenv>=1.0.0
-discord.py-self>=2.0.0
-python-telegram-bot>=20.0
+cryptography>=41.0.0
+email-validator>=2.0.0

@@ -1,48 +1,95 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, EmailStr
 from typing import Optional, List
 from datetime import datetime
 
-# User Schemas
-class UserBase(BaseModel):
-    discord_id: str
-    username: str
-    avatar: Optional[str] = None
-    email: Optional[str] = None
 
-class UserCreate(UserBase):
-    pass
+# ============ Auth ============
+class UserCreate(BaseModel):
+    email: EmailStr
+    password: str
 
-class UserResponse(UserBase):
+class UserLogin(BaseModel):
+    email: EmailStr
+    password: str
+
+class Token(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+class UserResponse(BaseModel):
     id: int
+    email: str
     created_at: datetime
     
     class Config:
         from_attributes = True
 
-# Token Schema
-class Token(BaseModel):
-    access_token: str
-    token_type: str
 
-# Config Schemas
-class ConfigUpdate(BaseModel):
-    discord_token: str
-    telegram_regular_token: str
-    telegram_regular_chat_id: str
-    telegram_premium_token: str
-    telegram_premium_chat_id: str
-    # Optional fields
-    alert_channel_ids: Optional[str] = "[]"
-    ticker_channel_ids: Optional[str] = "[]"
-    premium_tickers: Optional[str] = "[]"
-    vip_user_ids: Optional[str] = "[]"
-    gemini_api_key: Optional[str] = None
-    enable_enrichment: bool = False
+# ============ Telegram ============
+class TelegramUpdate(BaseModel):
+    bot_token: str
+    chat_id: str
 
-class ConfigResponse(ConfigUpdate):
+class TelegramResponse(BaseModel):
     id: int
-    user_id: int
-    discord_token_encrypted: str # We might not want to return this, but for now
+    chat_id: str
+    created_at: datetime
     
     class Config:
         from_attributes = True
+
+
+# ============ Discord Sources ============
+class DiscordSourceCreate(BaseModel):
+    source_type: str  # "channel" or "user"
+    source_id: str
+    label: Optional[str] = None
+
+class DiscordSourceResponse(BaseModel):
+    id: int
+    source_type: str
+    source_id: str
+    label: Optional[str]
+    feed_contract: str
+    created_at: datetime
+    
+    class Config:
+        from_attributes = True
+
+class FeedContractUpdate(BaseModel):
+    contract_json: str  # JSON string
+
+
+# ============ Workers ============
+class WorkerCreate(BaseModel):
+    name: Optional[str] = "default"
+
+class WorkerResponse(BaseModel):
+    id: int
+    name: str
+    status: str
+    last_seen_at: Optional[datetime]
+    created_at: datetime
+    
+    class Config:
+        from_attributes = True
+
+class WorkerKeyResponse(BaseModel):
+    id: int
+    name: str
+    api_key: str  # Only returned on creation (plain text)
+
+class WorkerHeartbeat(BaseModel):
+    status: str = "active"
+    message_count: Optional[int] = None
+    error_count: Optional[int] = None
+
+
+# ============ Config Export ============
+class WorkerConfigExport(BaseModel):
+    telegram_bot_token: str
+    telegram_chat_id: str
+    discord_channel_ids: List[str]
+    discord_user_ids: List[str]
+    feed_contracts: dict
+    enable_enrichment: bool = False
